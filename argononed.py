@@ -1,79 +1,95 @@
-﻿#!/usr/bin/python3
+#!/usr/bin/python3
+"""
+This script sets the fan speed and monitors power button events.
 
-#
-# This script set fan speed and monitor power button events.
-#
-# Fan Speed is set by sending 0 to 100 to the MCU (Micro Controller Unit)
-# The values will be interpreted as the percentage of fan speed, 100% being maximum
-#
-# Power button events are sent as a pulse signal to BCM Pin 4 (BOARD P7)
-# A pulse width of 20-30ms indicates reboot request (double-tap)
-# A pulse width of 40-50ms indicates shutdown request (hold and release after 3 secs)
-#
-# Additional comments are found in each function below
-#
-# Standard Deployment/Triggers:
-#  * Raspbian, OSMC: Runs as service via /lib/systemd/system/argononed.service
-#  * lakka, libreelec: Runs as service via /storage/.config/system.d/argononed.service
-#  * recalbox: Runs as service via /etc/init.d/
-#
+Fan Speed is set by sending 0 to 100 to the MCU (Micro Controller Unit)
+The values will be interpreted as the percentage of fan speed, 100% being maximum
+
+Power button events are sent as a pulse signal to BCM Pin 4 (BOARD P7)
+A pulse width of 20-30ms indicates reboot request (double-tap)
+A pulse width of 40-50ms indicates shutdown request (hold and release after 3 secs)
+
+Standard Deployment/Triggers:
+ * Raspbian, OSMC: Runs as service via /lib/systemd/system/argononed.service
+ * lakka, libreelec: Runs as service via /storage/.config/system.d/argononed.service
+ * recalbox: Runs as service via /etc/init.d/
+"""
 
 # For Libreelec/Lakka, note that we need to add system paths
 # import sys
 # sys.path.append('/storage/.kodi/addons/virtual.rpi-tools/lib')
-import RPi.GPIO as GPIO
-
-
-from pathlib import Path
 import sys
 import os
 import time
-
+import datetime
 from threading import Thread
 from queue import Queue
 
+import smbus
+from RPi import GPIO
+
 sys.path.append("/etc/argon/")
-from argonsysinfo import *
-from argonlogging import *
-from argonconfig import *
-from version import *
+# pylint: disable=wrong-import-position
+from argonsysinfo import (argonsysinfo_getCurrentFanSpeed, argonsysinfo_recordCurrentFanSpeed,
+                          argonsysinfo_getcputemp, argonsysinfo_getmaxhddtemp,
+                          argonsysinfo_gethddtemp, argonsysinfo_listcpuusage,
+                          argonsysinfo_listhddusage, argonsysinfo_diskusage,
+                          argonsysinfo_listraid, argonsysinfo_getram,
+                          argonsysinfo_getipList, argonsysinfo_kbstr)
+from argonlogging import enableLogging, logDebug, logInfo, logError
+from argonconfig import (loadCPUFanConfig, loadHDDFanConfig, loadOLEDConfig, loadTempConfig,
+                         loadDebugMode)
+from version import ARGON_VERSION
+
+try:
+    import argoneonoled as oled
+    OLED_ENABLED = True
+except ImportError:
+    oled = None
+    OLED_ENABLED = False
+# pylint: enable=wrong-import-position
 
 # Initialize I2C Bus
-import smbus
+bus = smbus.SMBus(1 if GPIO.RPI_REVISION in (2, 3) else 0)
 
-rev = GPIO.RPI_REVISION
-if rev == 2 or rev == 3:
-    bus=smbus.SMBus(1)
-else:
-    bus=smbus.SMBus(0)
+ADDR_FAN = 0x1a
+PIN_SHUTDOWN = 4
 
-CONFIG_FILE='/etc/argoneon.conf'
-OLED_ENABLED=False
+WEEKDAYNAMELIST = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+MONTHLIST = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
-#
-# Enable logging
-#
-if os.path.exists("/etc/argon/argoneonoled.py"):
-    import datetime
-    from argoneonoled import *
-    OLED_ENABLED=True
+FONTWD_SML = 6       # Maps to 6x8
+FONTWD_REG = 8       # Maps to 8x16
+STD_LEFT_OFFSET = 54
+DEGREE_SIGN = chr(167)
 
-#
-# Enable debug logging if requested
-#
-enableLogging( loadDebugMode() )
 
-ADDR_FAN=0x1a
-PIN_SHUTDOWN=4
+def setupGPIO():
+    """Configure the power button pin."""
+    GPIO.setwarnings(False)
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(PIN_SHUTDOWN, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
 
-GPIO.setwarnings(False)
-GPIO.setmode(GPIO.BCM)
-GPIO.setup(PIN_SHUTDOWN, GPIO.IN,  pull_up_down=GPIO.PUD_DOWN)
 
-# This function is the thread that monitors activity in our shutdown pin
-# The pulse width is measured, and the corresponding shell command will be issued
+def pulseAction(pulsetime):
+    """
+    Map the width of a power button pulse (in 10ms units) to the action to take:
+    "REBOOT", "SHUTDOWN", "OLEDSWITCH" or None.
+    """
+    if 2 <= pulsetime <= 3:
+        return "REBOOT"
+    if 4 <= pulsetime <= 5:
+        return "SHUTDOWN"
+    if 6 <= pulsetime <= 7:
+        return "OLEDSWITCH"
+    return None
+
 
 def shutdown_check(writeq):
+    """
+    Thread that monitors activity on the shutdown pin.  The pulse width is measured, and the
+    corresponding shell command will be issued.
+    """
     while True:
         pulsetime = 1
         GPIO.wait_for_edge(PIN_SHUTDOWN, GPIO.RISING)
@@ -81,85 +97,78 @@ def shutdown_check(writeq):
         while GPIO.input(PIN_SHUTDOWN) == GPIO.HIGH:
             time.sleep(0.01)
             pulsetime += 1
-        if pulsetime >=2 and pulsetime <=3:
-            # Testing
-            #writeq.put("OLEDSWITCH")
+        action = pulseAction(pulsetime)
+        if action == "REBOOT":
             writeq.put("OLEDSTOP")
             os.system("reboot")
-        elif pulsetime >=4 and pulsetime <=5:
+        elif action == "SHUTDOWN":
             writeq.put("OLEDSTOP")
             os.system("shutdown now -h")
-        elif pulsetime >=6 and pulsetime <=7:
+        elif action == "OLEDSWITCH":
             writeq.put("OLEDSWITCH")
 
-#
-#
-#
+
 def get_fanspeed(tempval, configlist):
     """
     Returns the corresponding fan speed for the given temperature. The
     configuration data is a dict mapping temperature thresholds to fan speeds.
     """
     retval = 0
-    if len(configlist) > 0:
-        for k in configlist.keys():
-            if tempval >= float(k):
-                retval=int(configlist[k])
-                logDebug( "Temperature (" + str(tempval) + ") >= " + str(k) + " suggesting fanspeed of " + str(retval) )
-    logDebug( "Returning fanspeed of " + str(retval))
+    for k in configlist.keys():
+        if tempval >= float(k):
+            retval = int(configlist[k])
+            logDebug(f"Temperature ({tempval}) >= {k} suggesting fanspeed of {retval}")
+    logDebug(f"Returning fanspeed of {retval}")
     return retval
 
 
-# This function is the thread that monitors temperature and sets the fan speed
-# The value is fed to get_fanspeed to get the new fan speed
-# To prevent unnecessary fluctuations, lowering fan speed is delayed by 30 seconds
-#
-# Location of config file varies based on OS
-#
+def setFanOff():
+    """Turn the fan off."""
+    setFanSpeed(overrideSpeed=0)
 
-def setFanOff ():
-    setFanSpeed (overrideSpeed = 0)
 
-def setFanFlatOut ():
-    setFanSpeed (overrideSpeed = 100)
+def setFanFlatOut():
+    """Run the fan at full speed."""
+    setFanSpeed(overrideSpeed=100)
 
-def setFanSpeed (overrideSpeed : int = None, instantaneous : bool = True):
+
+def setFanSpeed(overrideSpeed: int = None, instantaneous: bool = True):
     """
-    Set the fanspeed.  Support override (overrideSpeed) with a specific value, and 
-    an instantaneous change.  Some hardware does not like the sudden change, it wants the
-    speed set to 100% THEN changed to the new value.  Not really sure why this is.
+    Set the fanspeed.  Support override (overrideSpeed) with a specific value, and
+    an instantaneous change.  Lowering the speed is delayed by 30 seconds unless
+    instantaneous is set, to prevent fluctuations.  Some hardware does not like the sudden
+    change, it wants the speed set to 100% THEN changed to the new value.
     """
-    prevspeed    = argonsysinfo_getCurrentFanSpeed()
+    prevspeed = argonsysinfo_getCurrentFanSpeed()
     if not prevspeed:
         prevspeed = 0
-        argonsysinfo_recordCurrentFanSpeed( prevspeed )
-    
+        argonsysinfo_recordCurrentFanSpeed(prevspeed)
+
     if overrideSpeed is not None:
         newspeed = overrideSpeed
     else:
-        newspeed = max([get_fanspeed(argonsysinfo_getcputemp(), loadCPUFanConfig())
-                       ,get_fanspeed(argonsysinfo_getmaxhddtemp(), loadHDDFanConfig())
-                       ]
-                      )
+        newspeed = max(get_fanspeed(argonsysinfo_getcputemp(), loadCPUFanConfig()),
+                       get_fanspeed(argonsysinfo_getmaxhddtemp(), loadHDDFanConfig()))
         if newspeed < prevspeed and not instantaneous:
             # Pause 30s before speed reduction to prevent fluctuations
             time.sleep(30)
 
     # Make sure the value is in 0-100 range
-    newspeed = max([min([100,newspeed]),0])
-    if overrideSpeed is not None or (prevspeed != newspeed):
+    newspeed = max(min(100, newspeed), 0)
+    if overrideSpeed is not None or prevspeed != newspeed:
         try:
             if newspeed > 0:
                 # Spin up to prevent issues on older units
-                bus.write_byte(ADDR_FAN,100)
+                bus.write_byte(ADDR_FAN, 100)
                 time.sleep(1)
-            bus.write_byte(ADDR_FAN,int(newspeed))
-            logging.debug( "writing to fan port, speed " + str(newspeed))
-            argonsysinfo_recordCurrentFanSpeed( newspeed )
-        except IOError:
-            logError( "Error trying to update fan speed.")
+            bus.write_byte(ADDR_FAN, int(newspeed))
+            logDebug(f"writing to fan port, speed {newspeed}")
+            argonsysinfo_recordCurrentFanSpeed(newspeed)
+        except OSError:
+            logError("Error trying to update fan speed.")
             return prevspeed
     return newspeed
+
 
 def temp_check():
     """
@@ -168,451 +177,411 @@ def temp_check():
     """
     setFanOff()
     while True:
-        setFanSpeed (instantaneous = False)
+        setFanSpeed(instantaneous=False)
         time.sleep(60)
-#
-# This function is the thread that updates OLED
-#
-def display_loop(readq):
-    weekdaynamelist = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    monthlist = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
-    oledscreenwidth = oled_getmaxX()
 
-    fontwdSml = 6    # Maps to 6x8
-    fontwdReg = 8    # Maps to 8x16
-    stdleftoffset = 54
 
-    temperature="C"
-    temperature = loadTempConfig()
+def formatTemperature(celsius, scale):
+    """Format a temperature for the OLED, converting to Fahrenheit if scale is not 'C'."""
+    if scale == "C":
+        return str(celsius)[0:4]
+    return str(32 + 9 * celsius / 5)[0:5]
 
-    print( "Temperature config is " + temperature )
-    screensavermode = False
+
+def raidStatus(state):
+    """Pick the most relevant part of a RAID state such as "clean, degraded, recovering"."""
+    statusList = state.split(", ")
+    return statusList[min(len(statusList), 3) - 1].capitalize()
+
+
+class ScreenRenderer:
+    """
+    Draws the individual OLED screens.  Screens that have more data than fits on a page
+    (e.g. several disks) keep the remainder in self.curlist, and are shown again until it
+    is empty.  Every draw method returns True if something was drawn, False if there was
+    nothing to show (so the display moves on to the next screen).
+    """
+
+    def __init__(self, temperature):
+        self.width = oled.oled_getmaxX()
+        self.temperature = temperature
+        self.curlist = []
+        self.cpuusagelist = []
+        # Used to calculate bandwidth
+        self.prevData = argonsysinfo_diskusage()
+        self.prevTime = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        self.timespan = 1
+
+    def draw(self, screen):
+        """Draw the named screen.  Unknown names show the clock."""
+        handler = getattr(self, "draw_" + screen, self.draw_clock)
+        try:
+            return handler()
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            # Never let a failure to gather data kill the display thread
+            logError(f"Error processing information for {screen.upper()} display: {error}")
+            self.curlist = []
+            return False
+
+    def draw_cpu(self):
+        """CPU usage, a bar per core."""
+        if not self.curlist:
+            if not self.cpuusagelist:
+                self.cpuusagelist = argonsysinfo_listcpuusage()
+            self.curlist = self.cpuusagelist
+        if not self.curlist:
+            return False
+        oled.oled_loadbg("bgcpu")
+        yoffset = 0
+        for _ in range(4):
+            if not self.curlist:
+                break
+            tmpitem = self.curlist.pop(0)
+            oled.oled_writetext(tmpitem["title"] + ": " + str(tmpitem["value"]) + "%",
+                                STD_LEFT_OFFSET, yoffset, FONTWD_SML)
+            oled.oled_drawfilledrectangle(
+                STD_LEFT_OFFSET, yoffset + 12,
+                int((self.width - STD_LEFT_OFFSET - 4) * tmpitem["value"] / 100), 2)
+            yoffset = yoffset + 16
+        return True
+
+    def draw_storage(self):
+        """Storage size and percent used for each disk."""
+        if not self.curlist:
+            tmpobj = argonsysinfo_listhddusage()
+            for curdev, info in tmpobj.items():
+                self.curlist.append({"title": curdev,
+                                     "value": argonsysinfo_kbstr(info['total']),
+                                     "usage": int(info['percent'])})
+        if not self.curlist:
+            return False
+        oled.oled_loadbg("bgstorage")
+        yoffset = 16
+        for _ in range(3):
+            if not self.curlist:
+                break
+            tmpitem = self.curlist.pop(0)
+            # Right column first, safer to overwrite white space
+            oled.oled_writetextaligned(tmpitem["value"], 77, yoffset, self.width - 77, 2,
+                                       FONTWD_SML)
+            oled.oled_writetextaligned(str(tmpitem["usage"]) + "%", 50, yoffset, 74 - 50, 2,
+                                       FONTWD_SML)
+            oled.oled_writetext(tmpitem["title"][0:8], 0, yoffset, FONTWD_SML)
+            yoffset = yoffset + 16
+        return True
+
+    def draw_bandwidth(self):
+        """Read and write bandwidth of each disk since the previous sample."""
+        if not self.curlist:
+            diskdata = argonsysinfo_diskusage()
+            for istop in diskdata:
+                for istart in self.prevData:
+                    if istop['disk'] == istart['disk']:
+                        istart['readsector'] = istop['readsector'] - istart['readsector']
+                        istart['writesector'] = istop['writesector'] - istart['writesector']
+            self.curlist = self.prevData
+            self.prevData = diskdata
+            stoptime = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            self.timespan = (stoptime - self.prevTime) / 1000000000
+            self.prevTime = stoptime
+        if not self.curlist:
+            return False
+
+        oled.oled_clearbuffer()
+        oled.oled_writetextaligned("BANDWIDTH", 0, 0, self.width, 1, FONTWD_SML)
+        oled.oled_writetextaligned("Write", 77, 16, self.width - 77, 2, FONTWD_SML)
+        oled.oled_writetextaligned("Read", 50, 16, 74 - 50, 2, FONTWD_SML)
+        oled.oled_writetext("Device", 0, 16, FONTWD_SML)
+
+        yoffset = 32
+        for _ in range(2):
+            if not self.curlist:
+                break
+            item = self.curlist.pop(0)
+            bandwidth = int((item['writesector'] / 2) / self.timespan)
+            oled.oled_writetextaligned(argonsysinfo_kbstr(bandwidth), 77, yoffset,
+                                       self.width - 77, 2, FONTWD_SML)
+            bandwidth = int((item['readsector'] / 2) / self.timespan)
+            oled.oled_writetextaligned(argonsysinfo_kbstr(bandwidth), 50, yoffset, 74 - 50, 2,
+                                       FONTWD_SML)
+            oled.oled_writetext(item['disk'], 0, yoffset, FONTWD_SML)
+            yoffset = yoffset + 16
+        return True
+
+    def draw_raid(self):
+        """Status of each RAID array, one per page."""
+        if not self.curlist:
+            self.curlist = argonsysinfo_listraid()['raidlist']
+        if not self.curlist:
+            return False
+        oled.oled_loadbg("bgraid")
+        tmpitem = self.curlist.pop(0)
+        info = tmpitem["info"]
+        oled.oled_writetextaligned(tmpitem["title"], 0, 0, STD_LEFT_OFFSET, 1, FONTWD_SML)
+        oled.oled_writetextaligned(tmpitem["value"], 0, 8, STD_LEFT_OFFSET, 1, FONTWD_SML)
+        oled.oled_writetextaligned(argonsysinfo_kbstr(info["size"]), 0, 56, STD_LEFT_OFFSET, 1,
+                                   FONTWD_SML)
+        status = raidStatus(info['state'])
+        oled.oled_writetext(status, STD_LEFT_OFFSET, 8, FONTWD_SML)
+        rebuild = info['resync']
+        if len(rebuild) > 0:
+            label = "Progess: " if status.lower() == "checking" else "Rebuild: "
+            oled.oled_writetext(label + rebuild.split(" ")[0], STD_LEFT_OFFSET, 16, FONTWD_SML)
+        devices = str(int(info["devices"]))
+        for label, key, yoffset in (("Active:", "active", 32),
+                                    ("Working:", "working", 40),
+                                    ("Failed:", "failed", 48)):
+            oled.oled_writetext(label + str(int(info[key])) + "/" + devices,
+                                STD_LEFT_OFFSET, yoffset, FONTWD_SML)
+        return True
+
+    def draw_ram(self):
+        """Free memory percentage, and total memory."""
+        oled.oled_loadbg("bgram")
+        tmpraminfo = argonsysinfo_getram()
+        boxwidth = self.width - STD_LEFT_OFFSET
+        oled.oled_writetextaligned(tmpraminfo["percent"] + "%", STD_LEFT_OFFSET, 8, boxwidth, 1,
+                                   FONTWD_REG)
+        oled.oled_writetextaligned("of", STD_LEFT_OFFSET, 24, boxwidth, 1, FONTWD_REG)
+        oled.oled_writetextaligned(tmpraminfo["gb"] + "GB", STD_LEFT_OFFSET, 40, boxwidth, 1,
+                                   FONTWD_REG)
+        return True
+
+    def draw_temp(self):
+        """CPU temperature (and disk min/max if known), with a bar for the highest."""
+        oled.oled_loadbg("bgtemp")
+        hddtemps = list(argonsysinfo_gethddtemp().values())
+        cpucval = argonsysinfo_getcputemp()
+        unit = DEGREE_SIGN + self.temperature
+        if hddtemps:
+            maxcval = max(*hddtemps, cpucval)
+            alltempobj = {"cpu": cpucval, "hdd min": min(hddtemps), "hdd max": max(hddtemps)}
+            displayrowht = 8
+            displayrow = 8
+            for curdev, value in alltempobj.items():
+                tmpstr = formatTemperature(value, self.temperature)
+                if len(curdev) <= 3:
+                    oled.oled_writetext(curdev.upper() + ": " + tmpstr + unit,
+                                        STD_LEFT_OFFSET, displayrow, FONTWD_SML)
+                else:
+                    oled.oled_writetext(curdev.upper() + ":", STD_LEFT_OFFSET, displayrow,
+                                        FONTWD_SML)
+                    oled.oled_writetext("     " + tmpstr + unit, STD_LEFT_OFFSET,
+                                        displayrow + displayrowht, FONTWD_SML)
+                displayrow = displayrow + displayrowht * 2
+        else:
+            maxcval = cpucval
+            oled.oled_writetextaligned(formatTemperature(cpucval, self.temperature) + unit,
+                                       STD_LEFT_OFFSET, 24, self.width - STD_LEFT_OFFSET, 1,
+                                       FONTWD_REG)
+
+        # Temperature Bar: 40C is min, 80C is max
+        maxht = 21
+        barht = max(1, min(maxht, int(maxht * (maxcval - 40) / 40)))
+        oled.oled_drawfilledrectangle(24, 20 + (maxht - barht), 3, barht, 2)
+        return True
+
+    def draw_ip(self):
+        """Interface name and IP address, one per page."""
+        if not self.curlist:
+            self.curlist = argonsysinfo_getipList()
+        if not self.curlist:
+            return False
+        item = self.curlist.pop(0)
+        oled.oled_loadbg("bgip")
+        oled.oled_writetextaligned(item[0], 0, 0, self.width, 1, FONTWD_REG)
+        oled.oled_writetextaligned(item[1], 0, 16, self.width, 1, FONTWD_REG)
+        return True
+
+    def draw_clock(self):
+        """Date, day of the week and time (HH:MM)."""
+        oled.oled_loadbg("bgtime")
+        curtime = datetime.datetime.now()
+        boxwidth = self.width - STD_LEFT_OFFSET
+
+        # Month/Day
+        outstr = MONTHLIST[curtime.month - 1] + f"{curtime.day:>2}"
+        oled.oled_writetextaligned(outstr, STD_LEFT_OFFSET, 8, boxwidth, 1, FONTWD_REG)
+
+        # Day of Week
+        oled.oled_writetextaligned(WEEKDAYNAMELIST[curtime.weekday()], STD_LEFT_OFFSET, 24,
+                                   boxwidth, 1, FONTWD_REG)
+
+        # Time
+        outstr = f"{curtime.hour:02}:{curtime.minute:02}"
+        oled.oled_writetextaligned(outstr, STD_LEFT_OFFSET, 40, boxwidth, 1, FONTWD_REG)
+        return True
+
+
+class ScreenSaver:
+    """Tracks idle seconds, and blanks the screen once the timeout is reached."""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.counter = 0
+        self.active = False
+
+    def reset(self):
+        """Activity seen; the screen may be shown again."""
+        self.active = False
+        self.counter = 0
+
+    def tick(self):
+        """Count a second of inactivity, blanking the display if the timeout is reached."""
+        self.counter = self.counter + 1
+        if self.timeout <= self.counter and not self.active:
+            self.active = True
+            oled.oled_fill(0)
+            oled.oled_reset()
+            oled.oled_power(False)
+
+
+def loadDisplaySettings():
+    """
+    Return (screen saver seconds, seconds per screen, list of screens) from the OLED
+    configuration.  The list is empty if the display is disabled.
+    """
     screensaversec = 120
-    screensaverctr = 0
-
-    screenenabled = ["clock", "ip"]
-    prevscreen = ""
-    curscreen = ""
-    screenid = 0
     screenjogtime = 0
-    screenjogflag = 0  # start with screenid 0
-    cpuusagelist = []
-    curlist = []
+    screenenabled = ["clock", "ip"]
 
-    tmpconfig=loadOLEDConfig()  
-
+    tmpconfig = loadOLEDConfig()
     if "screensaver" in tmpconfig:
         screensaversec = int(tmpconfig["screensaver"])
     if "screenduration" in tmpconfig:
         screenjogtime = int(tmpconfig["screenduration"])
     if "screenlist" in tmpconfig:
-        screenenabled = tmpconfig["screenlist"].replace("\"","").split(" ")
+        screenenabled = tmpconfig["screenlist"].replace("\"", "").split(" ")
+    if tmpconfig.get("enabled") == "N":
+        screenenabled = []
+    return screensaversec, screenjogtime, screenenabled
 
-    if "enabled" in tmpconfig:
-        if tmpconfig["enabled"] == "N":
-            screenenabled = []
 
-    #
-    # Setup some variables to help calculate bandwidth
-    #
-    timespan = 1
-    prevData = argonsysinfo_diskusage()
-    prevTime = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+def waitForEvent(readq, screenjogtime, screensaver, renderer):
+    """
+    Wait while a screen is displayed.  Returns "OLEDSWITCH" if the button asked for the next
+    screen, "OLEDSTOP" if the display should shut down, "REFRESH" if the screen should be
+    redrawn (once a minute) or "TIMEOUT" once the screen has been shown for screenjogtime
+    seconds.
+    """
+    timeoutcounter = 0
+    while timeoutcounter < screenjogtime or screenjogtime == 0:
+        qdata = readq.get() if not readq.empty() else ""
+        if qdata in ("OLEDSWITCH", "OLEDSTOP"):
+            return qdata
+
+        screensaver.tick()
+        if timeoutcounter == 0:
+            # Use 1 sec sleep get CPU usage
+            renderer.cpuusagelist = argonsysinfo_listcpuusage(1)
+        else:
+            time.sleep(1)
+
+        timeoutcounter = timeoutcounter + 1
+        if timeoutcounter >= 60 and not screensaver.active:
+            # Refresh data every minute, unless screensaver got triggered
+            return "REFRESH"
+    return "TIMEOUT"
+
+
+def display_loop(readq):
+    """
+    Thread that updates the OLED, cycling through the configured screens.  Messages on
+    readq (from the power button thread) switch screens or stop the display.
+    """
+    temperature = loadTempConfig()
+    print("Temperature config is " + temperature)
+
+    screensaversec, screenjogtime, screenenabled = loadDisplaySettings()
+    screensaver = ScreenSaver(screensaversec)
+    renderer = ScreenRenderer(temperature)
+
+    curscreen = ""
+    screenid = 0
+    screenjogflag = 0  # start with screenid 0
 
     while len(screenenabled) > 0:
-        if len(curlist) == 0 and screenjogflag == 1:
-            # Reset Screen Saver
-            screensavermode = False
-            screensaverctr = 0
-
-            # Update screen info
-            screenid = screenid + screenjogflag
-            if screenid >= len(screenenabled):
-                screenid = 0
+        if len(renderer.curlist) == 0 and screenjogflag == 1:
+            screensaver.reset()
+            screenid = (screenid + 1) % len(screenenabled)
         prevscreen = curscreen
         curscreen = screenenabled[screenid]
 
-        if screenjogtime == 0:
-            # Resets jogflag (if switched manually)
-            screenjogflag = 0
-        else:
+        # A jog time of 0 means only switch manually
+        screenjogflag = 0 if screenjogtime == 0 else 1
+
+        if not renderer.draw(curscreen):
+            # Next page due to error/no data
             screenjogflag = 1
+            continue
 
-        needsUpdate = False
-        if curscreen == "cpu":
-            # CPU Usage
-            if len(curlist) == 0:
-                try:
-                    if len(cpuusagelist) == 0:
-                        cpuusagelist = argonsysinfo_listcpuusage()
-                    curlist = cpuusagelist
-                except:
-                    logError( "Error processing information for CPU display")
-                    curlist = []
-            if len(curlist) > 0:
-                oled_loadbg("bgcpu")
+        if not screensaver.active:
+            # Update screen if not screen saver mode
+            oled.oled_power(True)
+            oled.oled_flushimage(prevscreen != curscreen)
+            oled.oled_reset()
 
-                # Display List
-                yoffset = 0
-                tmpmax = 4
-                while tmpmax > 0 and len(curlist) > 0:
-                    curline = ""
-                    tmpitem = curlist.pop(0)
-                    curline = tmpitem["title"]+": "+str(tmpitem["value"])+"%"
-                    oled_writetext(curline, stdleftoffset, yoffset, fontwdSml)
-                    oled_drawfilledrectangle(stdleftoffset, yoffset+12, int((oledscreenwidth-stdleftoffset-4)*tmpitem["value"]/100), 2)
-                    tmpmax = tmpmax - 1
-                    yoffset = yoffset + 16
-
-                needsUpdate = True
-            else:
-                # Next page due to error/no data
-                screenjogflag = 1
-        elif curscreen == "storage":
-            # Storage Info
-            if len(curlist) == 0:
-                try:
-                    tmpobj = argonsysinfo_listhddusage()
-                    for curdev in tmpobj:
-                        curlist.append({"title": curdev, "value": argonsysinfo_kbstr(tmpobj[curdev]['total']), "usage": int(tmpobj[curdev]['percent']) })
-                    #curlist = argonsysinfo_liststoragetotal()
-                except:
-                    logError( "Error processing information for STORAGE display")
-                    curlist = []
-            if len(curlist) > 0:
-                oled_loadbg("bgstorage")
-
-                yoffset = 16
-                tmpmax = 3
-                while tmpmax > 0 and len(curlist) > 0:
-                    tmpitem = curlist.pop(0)
-                    # Right column first, safer to overwrite white space
-                    oled_writetextaligned(tmpitem["value"], 77, yoffset, oledscreenwidth-77, 2, fontwdSml)
-                    oled_writetextaligned(str(tmpitem["usage"])+"%", 50, yoffset, 74-50, 2, fontwdSml)
-                    tmpname = tmpitem["title"]
-                    if len(tmpname) > 8:
-                        tmpname = tmpname[0:8]
-                    oled_writetext(tmpname, 0, yoffset, fontwdSml)
-
-                    tmpmax = tmpmax - 1
-                    yoffset = yoffset + 16
-                needsUpdate = True
-            else:
-                # Next page due to error/no data
-                screenjogflag = 1
-
-        elif curscreen == "bandwidth":
-            # Bandwidth info
-            if len(curlist) == 0:
-                try:
-                    diskdata = argonsysinfo_diskusage()
-                    for istop in diskdata:
-                        for istart in prevData:
-                            if istop['disk'] == istart['disk']:
-                                istart['readsector']  = istop['readsector'] - istart['readsector']
-                                istart['writesector'] = istop['writesector'] - istart['writesector']
-                    curlist   = prevData
-                    prevData  = diskdata
-                    stoptime  = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-                    timespan = (stoptime - prevTime)/1000000000
-                    prevTime  = stoptime
-                except:
-                    logError( "Error processing data for BANDWIDTH display")
-                    curlist = []
-            if len(curlist) > 0:
-
-                oled_clearbuffer()
-                oled_writetextaligned( "BANDWIDTH", 0, 0, oledscreenwidth, 1, fontwdSml)
-                oled_writetextaligned( "Write", 77, 16, oledscreenwidth-77, 2, fontwdSml)
-                oled_writetextaligned( "Read",  50, 16, 74-50,              2, fontwdSml)
-                oled_writetext( "Device", 0, 16, fontwdSml )
-
-                itemcount = 2
-                yoffset   = 32
-                while itemcount > 0 and len(curlist) >0:
-                    item = curlist.pop(0)
-                    bandwidth = int((item['writesector']/2)/timespan)
-                    oled_writetextaligned( argonsysinfo_kbstr(bandwidth), 77, yoffset, oledscreenwidth-77, 2, fontwdSml )
-                    bandwidth = int((item['readsector']/2)/timespan)
-                    oled_writetextaligned( argonsysinfo_kbstr(bandwidth), 50, yoffset, 74-50, 2, fontwdSml )
-                    oled_writetext( item['disk'], 0, yoffset, fontwdSml )
-                    itemcount = itemcount - 1
-                    yoffset   = yoffset + 16
-
-                needsUpdate = True
-            else:
-                # Next Page due to error/no data
-                screenjogFlag = 1
-
-        elif curscreen == "raid":
-            # Raid Info
-            if len(curlist) == 0:
-                try:
-                    tmpobj = argonsysinfo_listraid()
-                    curlist = tmpobj['raidlist']
-                except:
-                    logError( "Error processing display of RAID information.")
-                    curlist = []
-            if len(curlist) > 0:
-                oled_loadbg("bgraid")
-                tmpitem = curlist.pop(0)
-                oled_writetextaligned(tmpitem["title"], 0, 0, stdleftoffset, 1, fontwdSml)
-                oled_writetextaligned(tmpitem["value"], 0, 8, stdleftoffset, 1, fontwdSml)
-                oled_writetextaligned(argonsysinfo_kbstr(tmpitem["info"]["size"]), 0, 56, stdleftoffset, 1, fontwdSml)
-                rebuild = tmpitem['info']['resync']
-                statusList = tmpitem['info']['state'].split(", ")
-                if len(statusList) == 1:
-                    status = statusList[0]
-                if len(statusList) == 2:
-                    status = statusList[1]
-                if len(statusList) >=3:
-                    status = statusList[2]
-                status = status.capitalize()
-                oled_writetext( status, stdleftoffset, 8, fontwdSml )
-                if len(rebuild) > 0:
-                    percent = rebuild.split( " " )
-                    if status.lower() == "checking":
-                        label = "Progess: "
-                    else:
-                        label = "Rebuild: "
-                    oled_writetext(label + percent[0], stdleftoffset, 16, fontwdSml)
-                oled_writetext("Active:"+str(int(tmpitem["info"]["active"]))+"/"+str(int(tmpitem["info"]["devices"])), stdleftoffset, 32, fontwdSml)
-                oled_writetext("Working:"+str(int(tmpitem["info"]["working"]))+"/"+str(int(tmpitem["info"]["devices"])), stdleftoffset, 40, fontwdSml)
-                oled_writetext("Failed:"+str(int(tmpitem["info"]["failed"]))+"/"+str(int(tmpitem["info"]["devices"])), stdleftoffset, 48, fontwdSml)
-                needsUpdate = True
-            else:
-                # Next page due to error/no data
-                screenjogflag = 1
-
-        elif curscreen == "ram":
-            # RAM
-            try:
-                oled_loadbg("bgram")
-                tmpraminfo = argonsysinfo_getram()
-                oled_writetextaligned(tmpraminfo["percent"]+"%", stdleftoffset, 8, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-                oled_writetextaligned("of", stdleftoffset, 24, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-                oled_writetextaligned(tmpraminfo["gb"]+"GB", stdleftoffset, 40, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-                needsUpdate = True
-            except:
-                logError( "Error processing information for RAM display")
-                needsUpdate = False
-                # Next page due to error/no data
-                screenjogflag = 1
-        elif curscreen == "temp":
-            # Temp
-            try:
-                oled_loadbg("bgtemp")
-                hddtempctr = 0
-                maxcval = 0
-                mincval = 200
-
-
-                # Get min/max of hdd temp
-                hddtempobj = argonsysinfo_gethddtemp()
-                for curdev in hddtempobj:
-                    if hddtempobj[curdev] < mincval:
-                        mincval = hddtempobj[curdev]
-                    if hddtempobj[curdev] > maxcval:
-                        maxcval = hddtempobj[curdev]
-                    hddtempctr = hddtempctr + 1
-
-                cpucval = argonsysinfo_getcputemp()
-                if hddtempctr > 0:
-                    alltempobj = {"cpu": cpucval,"hdd min": mincval, "hdd max": maxcval}
-                    # Update max C val to CPU Temp if necessary
-                    if maxcval < cpucval:
-                        maxcval = cpucval
-
-                    displayrowht = 8
-                    displayrow = 8
-                    for curdev in alltempobj:
-                        if temperature == "C":
-                            # Celsius
-                            tmpstr = str(alltempobj[curdev])
-                            if len(tmpstr) > 4:
-                                tmpstr = tmpstr[0:4]
-                        else:
-                            # Fahrenheit
-                            tmpstr = str(32+9*(alltempobj[curdev])/5)
-                            if len(tmpstr) > 5:
-                                tmpstr = tmpstr[0:5]
-                        if len(curdev) <= 3:
-                            oled_writetext(curdev.upper()+": "+ tmpstr+ chr(167) +temperature, stdleftoffset, displayrow, fontwdSml)
-
-                        else:
-                            oled_writetext(curdev.upper()+":", stdleftoffset, displayrow, fontwdSml)
-
-                            oled_writetext("     "+ tmpstr+ chr(167) +temperature, stdleftoffset, displayrow+displayrowht, fontwdSml)
-                        displayrow = displayrow + displayrowht*2
-                else:
-                    maxcval = cpucval
-                    if temperature == "C":
-                        # Celsius
-                        tmpstr = str(cpucval)
-                        if len(tmpstr) > 4:
-                            tmpstr = tmpstr[0:4]
-                    else:
-                        # Fahrenheit
-                        tmpstr = str(32+9*(cpucval)/5)
-                        if len(tmpstr) > 5:
-                            tmpstr = tmpstr[0:5]
-
-                    oled_writetextaligned(tmpstr+ chr(167) +temperature, stdleftoffset, 24, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-
-                # Temperature Bar: 40C is min, 80C is max
-                maxht = 21
-                barht = int(maxht*(maxcval-40)/40)
-                if barht > maxht:
-                    barht = maxht
-                elif barht < 1:
-                    barht = 1
-                oled_drawfilledrectangle(24, 20+(maxht-barht), 3, barht, 2)
-
-                needsUpdate = True
-            except:
-                logError( "Error processing temerature information for TEMP display" )
-                needsUpdate = False
-                # Next page due to error/no data
-                screenjogflag = 1
-        elif curscreen == "ip":
-            # IP Address
-            try:
-                if len(curlist) == 0:
-                    curlist = argonsysinfo_getipList()
-            except:
-                logError( "Error processing information for IP display")
-                curlist = []
-
-            if len(curlist) > 0:
-                item = curlist.pop(0)
-                oled_loadbg("bgip")
-                oled_writetextaligned(item[0], 0, 0, oledscreenwidth, 1, fontwdReg)
-                oled_writetextaligned(item[1], 0,16, oledscreenwidth, 1, fontwdReg)
-                needsUpdate = True
-            else:
-                needsUpdate = False
-                # Next page due to error/no data
-                screenjogflag = 1
-        else:
-            try:
-                oled_loadbg("bgtime")
-                # Date and Time HH:MM
-                curtime = datetime.datetime.now()
-
-                # Month/Day
-                outstr = str(curtime.day).strip()
-                if len(outstr) < 2:
-                    outstr = " "+outstr
-                outstr = monthlist[curtime.month-1]+outstr
-                oled_writetextaligned(outstr, stdleftoffset, 8, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-
-                # Day of Week
-                oled_writetextaligned(weekdaynamelist[curtime.weekday()], stdleftoffset, 24, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-
-                # Time
-                outstr = str(curtime.minute).strip()
-                if len(outstr) < 2:
-                    outstr = "0"+outstr
-                outstr = str(curtime.hour)+":"+outstr
-                if len(outstr) < 5:
-                    outstr = "0"+outstr
-                oled_writetextaligned(outstr, stdleftoffset, 40, oledscreenwidth-stdleftoffset, 1, fontwdReg)
-
-                needsUpdate = True
-            except:
-                logError( "Error processing information of TIME display" )
-                needsUpdate = False
-                # Next page due to error/no data
-                screenjogflag = 1
-
-        if needsUpdate == True:
-            if screensavermode == False:
-                # Update screen if not screen saver mode
-                oled_power(True)
-                oled_flushimage(prevscreen != curscreen)
-                oled_reset()
-
-            timeoutcounter = 0
-            while timeoutcounter<screenjogtime or screenjogtime == 0:
-                qdata = ""
-                if readq.empty() == False:
-                    qdata = readq.get()
-
-                if qdata == "OLEDSWITCH":
-                    # Trigger screen switch
-                    screenjogflag = 1
-                    # Reset Screen Saver
-                    screensavermode = False
-                    screensaverctr = 0
-
-                    break
-                elif qdata == "OLEDSTOP":
-                    # End OLED Thread
-                    display_defaultimg()
-                    return
-                else:
-                    screensaverctr = screensaverctr + 1
-                    if screensaversec <= screensaverctr and screensavermode == False:
-                        screensavermode = True
-                        oled_fill(0)
-                        oled_reset()
-                        oled_power(False)
-
-                    if timeoutcounter == 0:
-                        # Use 1 sec sleep get CPU usage
-                        cpuusagelist = argonsysinfo_listcpuusage(1)
-                    else:
-                        time.sleep(1)
-
-                    timeoutcounter = timeoutcounter + 1
-                    if timeoutcounter >= 60 and screensavermode == False:
-                        # Refresh data every minute, unless screensaver got triggered
-                        screenjogflag = 0
-                        break
+        event = waitForEvent(readq, screenjogtime, screensaver, renderer)
+        if event == "OLEDSWITCH":
+            screenjogflag = 1
+            screensaver.reset()
+        elif event == "OLEDSTOP":
+            break
+        elif event == "REFRESH":
+            screenjogflag = 0
     display_defaultimg()
 
-def display_defaultimg():
-    # Load default image
-    #oled_power(True)
-    #oled_loadbg("bgdefault")
-    #oled_flushimage()
-    oled_fill(0)
-    oled_reset()
 
-if len(sys.argv) > 1:
-    cmd = sys.argv[1].upper()
+def display_defaultimg():
+    """Blank the display."""
+    oled.oled_fill(0)
+    oled.oled_reset()
+
+
+def startService():
+    """Start the power button, temperature and (if available) OLED threads."""
+    logInfo("argononed service version " + ARGON_VERSION + " starting.")
+    ipcq = Queue()
+    threads = [Thread(target=shutdown_check, args=(ipcq,)),
+               Thread(target=temp_check)]
+    if OLED_ENABLED:
+        threads.append(Thread(target=display_loop, args=(ipcq,)))
+    for thread in threads:
+        thread.start()
+    ipcq.join()
+
+
+def main(argv):
+    """Process the command given on the command line."""
+    if len(argv) <= 1:
+        return
+    enableLogging(loadDebugMode())
+    setupGPIO()
+
+    cmd = argv[1].upper()
     if cmd == "SHUTDOWN":
         # Signal poweroff
-        logInfo( "SHUTDOWN requested via shutdown of command of argononed service")
+        logInfo("SHUTDOWN requested via shutdown of command of argononed service")
         setFanOff()
-        bus.write_byte(ADDR_FAN,0xFF)
-        
+        bus.write_byte(ADDR_FAN, 0xFF)
+
     elif cmd == "FANOFF":
         # Turn off fan
         setFanOff()
-        logInfo( "FANOFF requested via fanoff command of the argononed service")
-        if OLED_ENABLED == True:
+        logInfo("FANOFF requested via fanoff command of the argononed service")
+        if OLED_ENABLED:
             display_defaultimg()
 
     elif cmd == "SERVICE":
         # Starts the power button and temperature monitor threads
         try:
-            logInfo( "argononed service version " + ARGON_VERSION + " starting.")
-            ipcq = Queue()
-            t1 = Thread(target = shutdown_check, args =(ipcq, ))
-
-            t2 = Thread(target = temp_check)
-            if OLED_ENABLED == True:
-                t3 = Thread(target = display_loop, args =(ipcq, ))
-
-            t1.start()
-            t2.start()
-            if OLED_ENABLED == True:
-                t3.start()
-            ipcq.join()
-        except:
+            startService()
+        except:  # pylint: disable=bare-except
             GPIO.cleanup()
 
     elif cmd == "VERSION":
-        print( "Version: " + ARGON_VERSION )
+        print("Version: " + ARGON_VERSION)
 
+
+if __name__ == "__main__":
+    main(sys.argv)

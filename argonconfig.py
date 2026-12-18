@@ -1,76 +1,89 @@
-﻿#
-# Configuration processing code
-#
+"""
+Configuration processing for the Argon EON scripts.
+
+All settings live in a single INI style file (CONFIG_FILE).  Anything missing from the
+file is filled in with a default value, and if the file does not exist it is created.
+"""
 import os
 import configparser
-CONFIG_FILE='/etc/argoneon.conf'
 
-#
+from argonlogging import logError
+
+CONFIG_FILE = '/etc/argoneon.conf'
+
+GENERAL_DEFAULTS = {'temperature': 'C',
+                    'debug': 'N'}
+
+OLED_DEFAULTS = {'screenduration': '40',
+                 'screensaver': '30',
+                 'screenlist': 'clock cpu storage bandwidth raid ram temp ip',
+                 'enabled': 'Y'}
+
+# Fan tables are only used when the section is missing entirely; the keys of these
+# sections are user chosen temperatures, so they are never merged key by key.
+CPUFAN_DEFAULTS = {'55.0': '30', '60.0': '55', '65.0': '100'}
+
+HDDFAN_DEFAULTS = {'40.0': '25', '44.0': '30', '46.0': '35',
+                   '48.0': '40', '50.0': '50', '52.0': '55',
+                   '54.0': '60', '60.0': '100'}
+
+
+def _setSectionDefaults(config, section, defaults):
+    """Create section if needed, and add any key from defaults that is missing."""
+    if section not in config:
+        config[section] = {}
+    for key, value in defaults.items():
+        if key not in config[section]:
+            config[section][key] = value
+
+
 def setOLEDDefaults(config):
     """
     Setup the default settings for the OLED section of the config file. Fills in
     missing keys with defaults: screenduration, screensaver, screenlist, and enabled.
     """
-    if not 'OLED' in config.keys():
-        config['OLED'] = {}
+    _setSectionDefaults(config, 'OLED', OLED_DEFAULTS)
 
-    if not 'screenduration' in config['OLED'].keys():
-        config['OLED']['screenduration'] = '40';
-    if not 'screensaver' in config['OLED'].keys():
-        config['OLED']['screensaver'] = '30'
-    if not 'screenlist' in config['OLED'].keys():
-        config['OLED']['screenlist'] = 'clock cpu storage bandwidth raid ram temp ip'
-    if not 'enabled' in config['OLED'].keys():
-        config['OLED']['enabled'] = 'Y'
 
-#
 def setGeneralDefaults(config):
     """
     Setup the defaults for the General section of the configuration file.
     """
-    if not 'General' in config.keys():
-        config['General'] = {'temperature' : 'C'}
+    _setSectionDefaults(config, 'General', GENERAL_DEFAULTS)
 
-    if not 'temperature' in  config['General'].keys():
-        config['General']['temperature'] = 'C';
 
-    if not 'debug' in config['General'].keys():
-        config['General']['debug'] = 'N'
-
-#
 def loadConfigAndDefaults():
     """
-    Load up the configuration file.  We utilize a single config file, and for everything that is
-    missing we setup default values for it.  This allows for one stop shopping for setting up the
-    configuration file, and if we need to we could actually write out the config if the file does 
-    not exist.
+    Load up the configuration file.  We utilize a single config file, and for everything that
+    is missing we setup default values for it.  If the file does not exist it is written out
+    with the defaults, so there is one place to go to change the configuration.
     """
-
+    config = configparser.ConfigParser()
     try:
-        config = configparser.ConfigParser()
-        config.read( CONFIG_FILE )
-    except Exception as e:
-        logError( "Error processing configuration file " + CONFIG_FILE + "exception is " + e )
+        config.read(CONFIG_FILE)
+    except configparser.Error as error:
+        logError(f"Error processing configuration file {CONFIG_FILE}, exception is {error}")
 
     #
     # Setup defaults for anything that is missing
     #
-    setGeneralDefaults( config )
-    setOLEDDefaults( config )
-    if not 'CPUFan' in config.keys():
-        config['CPUFan'] = {'55.0':'30', '60.0':'55', '65.0':'100'}
-    if not 'HDDFan' in config.keys():
-        config['HDDFan'] = {'40.0':'25', '44.0':'30', '46.0':'35',
-                            '48.0':'40', '50.0':'45', '50.0':'50',
-                            '52.0':'55', '54.0':'60', '60.0':'100'}
- 
-    if not os.path.exists( CONFIG_FILE ):
-        with open( CONFIG_FILE, 'w' ) as configfile:
-            config.write(configfile)
+    setGeneralDefaults(config)
+    setOLEDDefaults(config)
+    if 'CPUFan' not in config:
+        config['CPUFan'] = CPUFAN_DEFAULTS
+    if 'HDDFan' not in config:
+        config['HDDFan'] = HDDFAN_DEFAULTS
+
+    if not os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as configfile:
+                config.write(configfile)
+        except OSError as error:
+            logError(f"Unable to write configuration file {CONFIG_FILE}: {error}")
 
     return config
 
-#
+
 def loadCPUFanConfig():
     """
     Load the main configuration and return just the CPUFan portion. Configuration is
@@ -78,7 +91,7 @@ def loadCPUFanConfig():
     """
     return loadConfigAndDefaults()['CPUFan']
 
-#
+
 def loadHDDFanConfig():
     """
     Load the main configuration and return just the HDDFan portion. Configuration is
@@ -86,27 +99,25 @@ def loadHDDFanConfig():
     """
     return loadConfigAndDefaults()['HDDFan']
 
-#
+
 def loadOLEDConfig():
     """
     Obtain the OLED configuration info, and return it.
     """
-    config = loadConfigAndDefaults()['OLED']
-    return config;
+    return loadConfigAndDefaults()['OLED']
 
-#
+
 def loadTempConfig():
     """
-    Return the value we are supposed to be using for temperature, either Celcius, or Fahrenheit.
+    Return the temperature scale we are supposed to be using, either 'C' (Celsius) or
+    'F' (Fahrenheit).
     """
     return loadConfigAndDefaults()['General']['temperature']
 
-#
+
 def loadDebugMode():
     """
-    Return the value of the debugging setting.  'Y' is used to enable debug, Anything else is
-    no debugging
+    Return the value of the debugging setting.  'Y' is used to enable debug, anything else
+    means no debugging.
     """
-    if loadConfigAndDefaults()['General']['debug'] == 'Y':
-        return True
-    return False
+    return loadConfigAndDefaults()['General']['debug'] == 'Y'

@@ -103,3 +103,33 @@ If for some reason you don't like the changes, run argon-config and uninstall.  
 curl http://download.argon40.com/argoneon.sh | bash
 ```
 
+## Running the Tests
+
+The test suite lives in the `tests` directory.  The Raspberry Pi hardware (I2C bus, GPIO) is faked, so the tests can be run on any machine, not just an EON, and they never touch `/etc/argoneon.conf`, `/var/log/argoneon.log` or the real fan, display or RTC.
+
+Install the tools (Raspberry Pi OS / Debian / Ubuntu):
+
+```
+sudo apt install python3-pytest python3-psutil pylint
+```
+
+`shellcheck` is optional; if it is installed the shell scripts are checked with it as well.
+
+From the top of the repository run:
+
+```
+python3 -m pytest
+```
+
+To run a single file or test:
+
+```
+python3 -m pytest tests/test_argoneond.py
+python3 -m pytest tests/test_argoneond.py -k describe_schedule
+```
+
+The suite includes a test that runs pylint, so code that does not pass pylint fails the tests.  To run pylint by itself (the configuration is in `pyproject.toml`):
+
+```
+pylint *.py tests/*.py
+```
