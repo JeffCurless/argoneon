@@ -1,0 +1,27 @@
+# Tooling configuration only.  The scripts in this repository are not packaged; they
+# are copied to /etc/argon by argoneon.sh.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.pylint.main]
+# The tests import the scripts from the repository root.
+init-hook = "import sys, os; sys.path.insert(0, os.getcwd())"
+# smbus and RPi.GPIO are C extensions that pylint cannot introspect.
+extension-pkg-allow-list = ["smbus", "RPi.GPIO"]
+
+[tool.pylint.basic]
+# The project has always used camelCase for many function, argument and variable
+# names (several of which are part of the interface argon-status relies on), so
+# accept camelCase as well as snake_case rather than renaming everything.
+function-rgx = "[a-z_][a-zA-Z0-9_]*$"
+method-rgx = "[a-z_][a-zA-Z0-9_]*$"
+argument-rgx = "[a-z_][a-zA-Z0-9_]*$"
+variable-rgx = "[a-z_][a-zA-Z0-9_]*$"
+attr-rgx = "[a-z_][a-zA-Z0-9_]*$"
+# argon-status.py is installed as a command, hence the hyphen.
+module-rgx = "[a-z_][a-z0-9_-]*$"
+
+[tool.pylint.format]
+max-line-length = 100
